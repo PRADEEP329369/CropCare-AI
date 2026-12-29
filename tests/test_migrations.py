@@ -13,6 +13,9 @@ from database_migrations import (
     _migration_1,
     _migration_2,
     _migration_3,
+    _migration_4,
+    _migration_5,
+    _migration_6,
     migrate_database,
 )
 
@@ -98,6 +101,9 @@ class MigrationTests(unittest.TestCase):
                         3,
                         "environmental_observation_provenance_and_risk_links",
                     ),
+                    (4, "persistent_crop_care_calendar"),
+                    (5, "persistent_notification_read_state"),
+                    (6, "local_profile_and_app_preferences"),
                 ],
             )
 
@@ -172,19 +178,27 @@ class MigrationTests(unittest.TestCase):
                 original = project_root / name
                 original_uri = original.resolve().as_uri() + "?mode=ro"
                 with closing(sqlite3.connect(original_uri, uri=True)) as source:
-                    self.assertEqual(
-                        source.execute("PRAGMA user_version").fetchone()[0],
-                        0,
-                    )
+                    original_version = source.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0]
                 original_data = snapshot(original)
+                user_data = {
+                    table: rows
+                    for table, rows in original_data.items()
+                    if table != "schema_migrations"
+                }
 
                 migration_copy = self.directory / f"migration-{name}"
                 shutil.copy2(original, migration_copy)
                 backup = migrate_database(migration_copy)
+                if original_version == CURRENT_SCHEMA_VERSION:
+                    self.assertIsNone(backup)
+                    self.assertEqual(snapshot(migration_copy), original_data)
+                    continue
                 self.assertTrue(backup.is_file())
                 self.assertEqual(
-                    snapshot_existing_columns(migration_copy, original_data),
-                    original_data,
+                    snapshot_existing_columns(migration_copy, user_data),
+                    user_data,
                 )
                 with closing(sqlite3.connect(migration_copy)) as migrated:
                     self.assertEqual(
@@ -203,19 +217,31 @@ class MigrationTests(unittest.TestCase):
                 with closing(sqlite3.connect(backup)) as saved_backup:
                     self.assertEqual(
                         saved_backup.execute("PRAGMA user_version").fetchone()[0],
-                        0,
+                        original_version,
                     )
 
                 rollback_copy = self.directory / f"rollback-{name}"
                 shutil.copy2(original, rollback_copy)
 
-                def fail_after_first_migration(connection):
-                    _migration_1(connection)
+                migration_functions = {
+                    1: _migration_1,
+                    2: _migration_2,
+                    3: _migration_3,
+                    4: _migration_4,
+                    5: _migration_5,
+                    6: _migration_6,
+                }
+                next_version = original_version + 1
+                migration_name = f"_migration_{next_version}"
+                original_migration = migration_functions[next_version]
+
+                def fail_after_pending_migration(connection):
+                    original_migration(connection)
                     raise RuntimeError("simulated observed-schema failure")
 
                 with patch(
-                    "database_migrations._migration_1",
-                    side_effect=fail_after_first_migration,
+                    f"database_migrations.{migration_name}",
+                    side_effect=fail_after_pending_migration,
                 ):
                     with self.assertRaisesRegex(
                         RuntimeError,
@@ -227,7 +253,7 @@ class MigrationTests(unittest.TestCase):
                 with closing(sqlite3.connect(rollback_copy)) as rolled_back:
                     self.assertEqual(
                         rolled_back.execute("PRAGMA user_version").fetchone()[0],
-                        0,
+                        original_version,
                     )
                     self.assertEqual(
                         rolled_back.execute("PRAGMA foreign_key_check").fetchall(),
@@ -448,7 +474,7 @@ class MigrationTests(unittest.TestCase):
         with closing(sqlite3.connect(database_path)) as migrated:
             self.assertEqual(
                 migrated.execute("PRAGMA user_version").fetchone()[0],
-                3,
+                CURRENT_SCHEMA_VERSION,
             )
             self.assertEqual(
                 migrated.execute(
@@ -540,7 +566,7 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "simulated v3 migration failure"):
                 migrate_database(database_path)
 
-        backups = list(self.directory.glob("rollback-v2.pre-v3-*.db"))
+        backups = list(self.directory.glob("rollback-v2.pre-v6-*.db"))
         self.assertEqual(len(backups), 1)
         with closing(sqlite3.connect(database_path)) as rolled_back:
             self.assertEqual(rolled_back.execute("PRAGMA user_version").fetchone()[0], 2)
@@ -576,7 +602,7 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "simulated migration failure"):
             migrate_database(database_path, migration_hook=fail_after_partial_change)
 
-        backups = list(self.directory.glob("rollback.pre-v3-*.db"))
+        backups = list(self.directory.glob("rollback.pre-v6-*.db"))
         self.assertEqual(len(backups), 1)
 
         with closing(sqlite3.connect(database_path)) as connection:
@@ -627,7 +653,7 @@ class MigrationTests(unittest.TestCase):
 
         with closing(sqlite3.connect(database_path)) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 99)
-        self.assertEqual(list(self.directory.glob("newer.pre-v3-*.db")), [])
+        self.assertEqual(list(self.directory.glob("newer.pre-v6-*.db")), [])
 
     def test_application_schema_check_does_not_migrate(self):
         database_path = self.directory / "schema-check.db"

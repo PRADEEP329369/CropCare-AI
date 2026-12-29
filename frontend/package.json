@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "test": "node --test tests/explainability.test.js tests/severity.test.js tests/environmentalRisk.test.js tests/environmentalRiskView.test.js tests/treatmentRecommendations.test.js tests/plantHealthProgress.test.js tests/outbreakIntelligence.test.js",
+    "test": "node --test tests/explainability.test.js tests/severity.test.js tests/environmentalRisk.test.js tests/environmentalRiskView.test.js tests/treatmentRecommendations.test.js tests/plantHealthProgress.test.js tests/outbreakIntelligence.test.js tests/dashboardAnalytics.test.js tests/scanReport.test.js tests/plantComparison.test.js tests/imageUpload.test.js tests/diseaseAnalytics.test.js tests/requestErrors.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

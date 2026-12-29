@@ -10,7 +10,11 @@ from fastapi import HTTPException, UploadFile
 from PIL import Image
 from starlette.datastructures import Headers
 
-from backend.main import generate_gradcam_overlay, predict
+from backend.main import (
+    MAX_IMAGE_UPLOAD_BYTES,
+    generate_gradcam_overlay,
+    predict,
+)
 
 
 def build_gradcam_test_model():
@@ -58,6 +62,13 @@ def make_png(width=23, height=17):
     image = Image.new("RGB", (width, height), color=(100, 160, 80))
     buffer = BytesIO()
     image.save(buffer, format="PNG")
+    return buffer.getvalue(), image
+
+
+def make_jpeg(width=23, height=17):
+    image = Image.new("RGB", (width, height), color=(100, 160, 80))
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG")
     return buffer.getvalue(), image
 
 
@@ -264,6 +275,71 @@ class ExplainabilityTests(unittest.TestCase):
             "Please upload a JPG or PNG image.",
         )
         load_model.assert_not_called()
+
+    def test_jpeg_upload_remains_supported(self):
+        image_bytes, _ = make_jpeg()
+
+        class FixedModel:
+            def predict(self, image_array, verbose=0):
+                return np.asarray([[0.9, 0.1]], dtype=np.float32)
+
+        with (
+            patch("backend.main.load_model", return_value=(
+                FixedModel(),
+                ["Tomato__healthy", "Tomato__late_blight"],
+            )),
+            patch("backend.main.save_prediction"),
+            patch("backend.main.generate_gradcam_overlay", return_value=None),
+        ):
+            result = asyncio.run(
+                predict(make_upload(image_bytes, "image/jpeg"))
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["disease"], "healthy")
+
+    def test_oversized_upload_is_read_only_to_the_limit_plus_one(self):
+        class OversizeUpload:
+            content_type = "image/png"
+
+            def __init__(self):
+                self.requested_size = None
+
+            async def read(self, size=-1):
+                self.requested_size = size
+                return b"x" * size
+
+        upload = OversizeUpload()
+        with patch("backend.main.load_model") as load_model:
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(predict(upload))
+
+        self.assertEqual(upload.requested_size, MAX_IMAGE_UPLOAD_BYTES + 1)
+        self.assertEqual(raised.exception.status_code, 413)
+        load_model.assert_not_called()
+
+    def test_prediction_failure_logs_details_but_returns_generic_error(self):
+        image_bytes, _ = make_png()
+
+        with (
+            patch(
+                "backend.main.load_model",
+                side_effect=RuntimeError("private model path"),
+            ),
+            self.assertLogs("backend.main", level="ERROR") as captured,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(predict(make_upload(image_bytes)))
+
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertEqual(
+            raised.exception.detail,
+            "Prediction could not be completed. Please try again.",
+        )
+        self.assertNotIn("private model path", raised.exception.detail)
+        self.assertTrue(
+            any("private model path" in message for message in captured.output)
+        )
 
 
 if __name__ == "__main__":

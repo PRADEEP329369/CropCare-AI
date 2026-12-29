@@ -1,31 +1,52 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import {
   LayoutDashboard, ScanSearch, History, Leaf, Sprout, Upload,
   Activity, ShieldCheck, AlertTriangle, Trash2, Download, Menu,
   X, CheckCircle2, LoaderCircle, ImagePlus, ArrowRight,
-  Flower2, Plus, CalendarDays
+  Flower2, Plus, CalendarDays, Search, Camera, CloudSun,
+  HeartPulse, Stethoscope, ChevronRight, Bell, GitCompareArrows, Bot,
+  Settings2
 } from "lucide-react";
-import {
-  ResponsiveContainer, AreaChart, Area, XAxis, YAxis,
-  Tooltip, CartesianGrid
-} from "recharts";
 import { createExplainabilityView } from "./explainability.js";
+import { getRequestErrorMessage } from "./requestErrors.js";
 import {
   severityLabel,
   severityOptions,
   severitySourceLabel,
   validationStatusLabel
 } from "./severity.js";
-import EnvironmentalRiskPanel from "./EnvironmentalRiskPanel.jsx";
-import PlantHealthProgress from "./PlantHealthProgress.jsx";
-import TreatmentRecommendations from "./TreatmentRecommendations.jsx";
-import OutbreakIntelligence from "./OutbreakIntelligence.jsx";
+import {
+  buildScanInsights,
+  buildScanTrendData,
+  isHealthyClassification
+} from "./dashboardAnalytics.js";
+import { buildScanReportHtml } from "./scanReport.js";
+import { validatePlantImage } from "./imageUpload.js";
 import "./index.css";
 
 const API = "http://127.0.0.1:8000";
 const MIN_AVERAGE_BRIGHTNESS = 55;
 const MIN_LAPLACIAN_VARIANCE = 70;
+const DashboardCharts = lazy(() => import("./DashboardCharts.jsx"));
+const EnvironmentalRiskPanel = lazy(
+  () => import("./EnvironmentalRiskPanel.jsx")
+);
+const PlantHealthProgress = lazy(() => import("./PlantHealthProgress.jsx"));
+const TreatmentRecommendations = lazy(
+  () => import("./TreatmentRecommendations.jsx")
+);
+const OutbreakIntelligence = lazy(() => import("./OutbreakIntelligence.jsx"));
+const PlantHealthComparison = lazy(
+  () => import("./PlantHealthComparison.jsx")
+);
+const CropCareCalendar = lazy(() => import("./CropCareCalendar.jsx"));
+const NotificationCenter = lazy(() => import("./NotificationCenter.jsx"));
+const AgricultureAssistant = lazy(
+  () => import("./AgricultureAssistant.jsx")
+);
+const DiseaseAnalytics = lazy(() => import("./DiseaseAnalytics.jsx"));
+const UserSettings = lazy(() => import("./UserSettings.jsx"));
 
 const normalizeCrop = (crop) =>
   String(crop || "").trim().toLowerCase();
@@ -128,18 +149,42 @@ const inspectImageQuality = (file) =>
 function App() {
   const [page, setPage] = useState("overview");
   const [mobileMenu, setMobileMenu] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchState, setSearchState] = useState({
+    query: "",
+    results: [],
+    error: "",
+    loading: false
+  });
+  const [assistantPrompt, setAssistantPrompt] = useState("");
+  const [diseaseAlertsOnly, setDiseaseAlertsOnly] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [backendChecked, setBackendChecked] = useState(false);
+  const [chartRangeDays, setChartRangeDays] = useState(7);
   const [stats, setStats] = useState({});
+  const [dashboardLoading, setDashboardLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState("");
   const [history, setHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState("");
+  const [plantsDataLoading, setPlantsDataLoading] = useState(true);
+  const [plantsError, setPlantsError] = useState("");
+  const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [preview, setPreview] = useState("");
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [error, setError] = useState("");
   const [quality, setQuality] = useState(null);
   const [qualityChecking, setQualityChecking] = useState(false);
   const [qualityError, setQualityError] = useState("");
   const fileInputRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const searchContainerRef = useRef(null);
+  const plantNameInputRef = useRef(null);
   const qualityCheckId = useRef(0);
 
   // Plant Tracking state
@@ -172,11 +217,163 @@ function App() {
   const predictionRequestId = useRef(0);
   const explainability = createExplainabilityView(result, preview);
 
+  const checkBackend = async () => {
+    try {
+      await axios.get(`${API}/api/health`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const loadDashboard = async () => {
+    setDashboardLoading(true);
+    setDashboardError("");
+    try {
+      const response = await axios.get(`${API}/api/dashboard`);
+      setStats(response.data);
+    } catch (requestError) {
+      console.error("Dashboard error:", requestError);
+      setDashboardError(
+        getRequestErrorMessage(
+          requestError,
+          "Dashboard data could not be loaded. Check the backend connection and try again."
+        )
+      );
+      return null;
+    } finally {
+      setDashboardLoading(false);
+    }
+    return true;
+  };
+
+  const loadHistory = async () => {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const response = await axios.get(`${API}/api/history`);
+      const records = Array.isArray(response.data)
+        ? response.data
+        : response.data.records || [];
+
+      setHistory(records);
+      return records;
+    } catch (requestError) {
+      console.error("History error:", requestError);
+      setHistoryError(
+        getRequestErrorMessage(
+          requestError,
+          "Scan history could not be loaded. Check the backend connection and try again."
+        )
+      );
+      return null;
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const loadPlants = async () => {
+    setPlantsDataLoading(true);
+    setPlantsError("");
+    try {
+      const response = await axios.get(`${API}/api/plants`);
+      setPlants(Array.isArray(response.data) ? response.data : []);
+      return true;
+    } catch (requestError) {
+      console.error("Plant loading error:", requestError);
+      setPlantsError(
+        getRequestErrorMessage(
+          requestError,
+          "Plant profiles could not be loaded. Check the backend connection and try again."
+        )
+      );
+      return false;
+    } finally {
+      setPlantsDataLoading(false);
+    }
+  };
+
   useEffect(() => {
-    checkBackend();
-    loadDashboard();
-    loadHistory();
-    loadPlants();
+    Promise.resolve().then(() => {
+      checkBackend().then((isConnected) => {
+        setConnected(isConnected);
+        setBackendChecked(true);
+      });
+      loadDashboard();
+      loadHistory();
+      loadPlants();
+    });
+  }, []);
+
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!searchOpen || query.length < 2) return undefined;
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(async () => {
+      setSearchState({ query, results: [], error: "", loading: true });
+      try {
+        const response = await axios.get(`${API}/api/search`, {
+          params: { query },
+          signal: controller.signal
+        });
+        if (!controller.signal.aborted) {
+          setSearchState({
+            query,
+            results: Array.isArray(response.data.results)
+              ? response.data.results
+              : [],
+            error: "",
+            loading: false
+          });
+        }
+      } catch (requestError) {
+        if (!controller.signal.aborted) {
+          setSearchState({
+            query,
+            results: [],
+            error:
+              requestError.response?.data?.detail ||
+              "Search is unavailable. Check the backend connection.",
+            loading: false
+          });
+        }
+      }
+    }, 180);
+
+    return () => {
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [searchQuery, searchOpen]);
+
+  useEffect(() => {
+    const handleGlobalKeys = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+        searchInputRef.current?.focus();
+      } else if (event.key === "Escape" && searchOpen) {
+        setSearchOpen(false);
+        searchInputRef.current?.blur();
+      }
+    };
+
+    document.addEventListener("keydown", handleGlobalKeys);
+    return () => document.removeEventListener("keydown", handleGlobalKeys);
+  }, [searchOpen]);
+
+  useEffect(() => {
+    const handleOutsidePointer = (event) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(event.target)
+      ) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handleOutsidePointer);
+    return () => document.removeEventListener("pointerdown", handleOutsidePointer);
   }, []);
 
   useEffect(() => {
@@ -184,51 +381,6 @@ function App() {
       if (preview) URL.revokeObjectURL(preview);
     };
   }, [preview]);
-
-  const checkBackend = async () => {
-    try {
-      await axios.get(`${API}/api/health`);
-      setConnected(true);
-    } catch {
-      setConnected(false);
-    }
-  };
-
-  const loadDashboard = async () => {
-    try {
-      const response = await axios.get(`${API}/api/dashboard`);
-      setStats(response.data);
-    } catch (err) {
-      console.error("Dashboard error:", err);
-    }
-  };
-
-  // Load scan history and return the records.
-  const loadHistory = async () => {
-    try {
-      const response = await axios.get(`${API}/api/history`);
-
-      const records = Array.isArray(response.data)
-        ? response.data
-        : response.data.records || [];
-
-      setHistory(records);
-      return records;
-    } catch (err) {
-      console.error("History error:", err);
-      return null;
-    }
-  };
-
-  // Load plant profiles.
-  const loadPlants = async () => {
-    try {
-      const response = await axios.get(`${API}/api/plants`);
-      setPlants(Array.isArray(response.data) ? response.data : []);
-    } catch (err) {
-      console.error("Plant loading error:", err);
-    }
-  };
 
   const refreshPlantRecord = async (plant) => {
     const response = await axios.get(
@@ -551,19 +703,18 @@ function App() {
   };
 
   // Select and check an image.
-  const chooseImage = async (event) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-
+  const chooseImageFile = async (file) => {
     if (!file) return;
 
-    if (!file.type.startsWith("image/")) {
-      setError("Please select a valid image file.");
+    const validationMessage = validatePlantImage(file);
+    if (validationMessage) {
+      setError(validationMessage);
       return;
     }
 
     predictionRequestId.current += 1;
     setLoading(false);
+    setUploadProgress(null);
     setSelectedFile(file);
     setPreview(URL.createObjectURL(file));
     setResult(null);
@@ -595,6 +746,33 @@ function App() {
     }
   };
 
+  const chooseImage = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    await chooseImageFile(file);
+  };
+
+  const dropImage = async (event) => {
+    event.preventDefault();
+    setDragActive(false);
+    await chooseImageFile(event.dataTransfer.files?.[0]);
+  };
+
+  const removeSelectedImage = () => {
+    predictionRequestId.current += 1;
+    qualityCheckId.current += 1;
+    setSelectedFile(null);
+    setPreview("");
+    setResult(null);
+    setLoading(false);
+    setUploadProgress(null);
+    setQuality(null);
+    setQualityError("");
+    setQualityChecking(false);
+    setError("");
+    setPlantMessage("");
+  };
+
   // Predict disease and automatically assign accepted scans.
   const predictDisease = async () => {
     if (!selectedFile) {
@@ -608,6 +786,7 @@ function App() {
     const plantToAssign = selectedPlant;
 
     setLoading(true);
+    setUploadProgress(null);
     setError("");
     setResult(null);
     setPlantMessage("");
@@ -630,17 +809,34 @@ function App() {
 
       const formData = new FormData();
       formData.append("file", fileToAnalyze);
+      const scanDateTime = new Date().toLocaleString();
 
       // Send the image to the backend.
       const response = await axios.post(
         `${API}/api/predict`,
-        formData
+        formData,
+        {
+          onUploadProgress: (progressEvent) => {
+            if (progressEvent.total) {
+              setUploadProgress(
+                Math.min(
+                  100,
+                  Math.round((progressEvent.loaded / progressEvent.total) * 100)
+                )
+              );
+            }
+          }
+        }
       );
 
       if (predictionRequestId.current !== requestId) return;
 
       const prediction = response.data;
-      setResult(prediction);
+      setResult({
+        ...prediction,
+        scan_date_time:
+          prediction.scan_date_time || prediction.date_time || scanDateTime
+      });
 
       await loadDashboard();
       if (predictionRequestId.current !== requestId) return;
@@ -665,6 +861,32 @@ function App() {
         );
         return;
       }
+
+      const predictionConfidence = Number(prediction.confidence);
+      const matchingReportScans = updatedHistory.filter((scan) => {
+        const savedConfidence = Number(
+          String(scan.confidence || "").replace("%", "")
+        );
+        return (
+          !previousIds.has(String(scan.id)) &&
+          normalizeCrop(scan.crop) === normalizeCrop(prediction.crop) &&
+          scan.disease === prediction.disease &&
+          Number.isFinite(savedConfidence) &&
+          savedConfidence === predictionConfidence
+        );
+      });
+      const matchingReportScan =
+        matchingReportScans.length === 1 ? matchingReportScans[0] : null;
+
+      setResult({
+        ...prediction,
+        scan_id: matchingReportScan?.id,
+        scan_date_time:
+          matchingReportScan?.date_time ||
+          prediction.scan_date_time ||
+          prediction.date_time ||
+          scanDateTime
+      });
 
       // No selected plant means no automatic assignment.
       if (!plantToAssign) {
@@ -740,8 +962,36 @@ function App() {
     } finally {
       if (predictionRequestId.current === requestId) {
         setLoading(false);
+        setUploadProgress(null);
       }
     }
+  };
+
+  // Create a print-ready scan report that the user can save as a PDF.
+  const downloadScanReport = () => {
+    if (!result) return;
+
+    const reportWindow = window.open("", "_blank", "width=900,height=720");
+    if (!reportWindow) {
+      alert("Please allow pop-ups for CropCare AI to create your scan report.");
+      return;
+    }
+
+    const reportRecommendations =
+      result.scan_id &&
+      recommendationResult?.status === "available" &&
+      recommendationResult.scan_id === result.scan_id
+        ? recommendationResult.recommendations
+        : [];
+
+    reportWindow.document.write(
+      buildScanReportHtml({
+        result,
+        preview,
+        recommendations: reportRecommendations
+      })
+    );
+    reportWindow.document.close();
   };
 
   // Clear all scan history.
@@ -819,6 +1069,66 @@ function App() {
     }
   };
 
+  const selectGlobalSearchResult = (item) => {
+    setSearchOpen(false);
+    if (item.type === "scan") {
+      setDiseaseAlertsOnly(false);
+      setSearchQuery(item.search_text || item.title);
+      changePage("history");
+      return;
+    }
+
+    if (item.type === "plant" || item.type === "treatment") {
+      if (item.type === "treatment" && !item.plant_id) {
+        setError("This saved treatment record is not linked to a plant profile.");
+        return;
+      }
+      const plant = plants.find(
+        (entry) => Number(entry.id) === Number(item.plant_id || item.id)
+      ) || {
+        id: item.plant_id || item.id,
+        plant_name: item.plant_name || item.title,
+        crop: item.crop || ""
+      };
+      setSelectedPlant(plant);
+      setPlantRecord(null);
+      changePage("plants");
+      axios
+        .get(`${API}/api/plants/${plant.id}/record`)
+        .then((response) => setPlantRecord(response.data))
+        .catch((requestError) => {
+          setError(
+            requestError.response?.data?.detail ||
+              "Unable to load this plant's saved health record."
+          );
+        });
+      return;
+    }
+
+    if (item.type === "disease") {
+      setAssistantPrompt(
+        `What symptoms are listed for ${item.title}?`
+      );
+      changePage("assistant");
+    }
+  };
+
+  const runQuickAction = (action) => {
+    setSearchOpen(false);
+    if (action === "scan") {
+      changePage("detection");
+      fileInputRef.current?.click();
+    } else if (action === "history") {
+      setDiseaseAlertsOnly(false);
+      changePage("history");
+    } else if (action === "plant") {
+      changePage("plants");
+      window.setTimeout(() => plantNameInputRef.current?.focus(), 0);
+    } else if (action === "comparison") {
+      changePage("comparison");
+    }
+  };
+
   const getValue = (...keys) => {
     for (const key of keys) {
       if (stats[key] !== undefined && stats[key] !== null) {
@@ -847,14 +1157,39 @@ function App() {
     "diseased"
   );
 
-  const chartData = [...history]
-    .slice(0, 7)
-    .reverse()
-    .map((item, index) => ({
-      scan: `Scan ${index + 1}`,
-      confidence:
-        Number(String(item.confidence).replace("%", "")) || 0
-    }));
+  const latestScan = history[0] || null;
+  const latestConfidence = latestScan
+    ? Number(String(latestScan.confidence || "").replace("%", ""))
+    : 0;
+  const latestConfidenceWidth = Number.isFinite(latestConfidence)
+    ? Math.min(100, Math.max(0, latestConfidence))
+    : 0;
+  const healthTrendData = buildScanTrendData(
+    history,
+    chartRangeDays
+  );
+  const sparklineData = buildScanTrendData(history, 7);
+  const dashboardInsights = buildScanInsights(history);
+  const activeSearchState =
+    searchState.query === searchQuery.trim() ? searchState : null;
+  const searchResults = activeSearchState?.results || [];
+  const searchError = activeSearchState?.error || "";
+  const searchLoading =
+    searchQuery.trim().length >= 2 &&
+    (!activeSearchState || activeSearchState.loading);
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const filteredHistory = history.filter((scan) => {
+    const matchesSearch = [
+      scan.crop,
+      scan.disease,
+      scan.date_time,
+      scan.plant_name
+    ].some((value) => String(value || "").toLowerCase().includes(normalizedSearch));
+
+    return (!diseaseAlertsOnly || !isHealthyClassification(scan.disease)) &&
+      matchesSearch;
+  });
 
   // Use each plant's latest assigned scan for the plant health overview.
   const latestScanByPlant = new Map();
@@ -868,15 +1203,23 @@ function App() {
 
   const plantsWithLatestScans = [...latestScanByPlant.values()];
   const healthyPlants = plantsWithLatestScans.filter((scan) =>
-    String(scan.disease || "").toLowerCase().includes("healthy")
+    isHealthyClassification(scan.disease)
   ).length;
   const diseasedPlants = plantsWithLatestScans.filter((scan) =>
-    !String(scan.disease || "").toLowerCase().includes("healthy")
+    !isHealthyClassification(scan.disease)
   ).length;
   const plantsWithoutScans = Math.max(0, plants.length - plantsWithLatestScans.length);
 
   return (
     <div className="app-shell">
+      <input
+        id="leaf-image-input"
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/jpg"
+        onChange={chooseImage}
+        hidden
+      />
       {mobileMenu && (
         <div
           className="mobile-overlay"
@@ -889,7 +1232,7 @@ function App() {
           <div className="brand-icon"><Sprout size={25} /></div>
           <div>
             <h2>CropCare<span> AI</span></h2>
-            <p>SMART AGRICULTURE</p>
+            <p>SMART CARE FOR HEALTHY CROPS</p>
           </div>
           <button
             className="mobile-close"
@@ -904,37 +1247,86 @@ function App() {
         <nav className="navigation">
           <button
             className={page === "overview" ? "nav-item active" : "nav-item"}
+            aria-current={page === "overview" ? "page" : undefined}
             onClick={() => changePage("overview")}
           >
-            <LayoutDashboard size={19} /> Overview
+            <LayoutDashboard size={19} /> Dashboard
           </button>
 
           <button
             className={page === "detection" ? "nav-item active" : "nav-item"}
+            aria-current={page === "detection" ? "page" : undefined}
             onClick={() => changePage("detection")}
           >
-            <ScanSearch size={19} /> AI Detection
-          </button>
-
-          <button
-            className={page === "history" ? "nav-item active" : "nav-item"}
-            onClick={() => changePage("history")}
-          >
-            <History size={19} /> Scan History
+            <ScanSearch size={19} /> Disease Detection
           </button>
 
           <button
             className={page === "outbreak" ? "nav-item active" : "nav-item"}
+            aria-current={page === "outbreak" ? "page" : undefined}
             onClick={() => changePage("outbreak")}
           >
-            <Activity size={19} /> Outbreak Intelligence
+            <Activity size={19} /> Outbreaks
           </button>
 
           <button
             className={page === "plants" ? "nav-item active" : "nav-item"}
+            aria-current={page === "plants" ? "page" : undefined}
             onClick={() => changePage("plants")}
           >
-            <Flower2 size={19} /> Plant Tracking
+            <Flower2 size={19} /> Plant Care & Progress
+          </button>
+
+          <div className="nav-label nav-label-secondary">RECORDS</div>
+
+          <button
+            className={page === "history" ? "nav-item active" : "nav-item"}
+            aria-current={page === "history" ? "page" : undefined}
+            onClick={() => changePage("history")}
+          >
+            <History size={19} /> Scan History
+          </button>
+          <button
+            className={page === "comparison" ? "nav-item active" : "nav-item"}
+            aria-current={page === "comparison" ? "page" : undefined}
+            onClick={() => changePage("comparison")}
+          >
+            <GitCompareArrows size={19} /> Compare Scans
+          </button>
+          <button
+            className={page === "calendar" ? "nav-item active" : "nav-item"}
+            aria-current={page === "calendar" ? "page" : undefined}
+            onClick={() => changePage("calendar")}
+          >
+            <CalendarDays size={19} /> Care Calendar
+          </button>
+          <button
+            className={page === "notifications" ? "nav-item active" : "nav-item"}
+            aria-current={page === "notifications" ? "page" : undefined}
+            onClick={() => changePage("notifications")}
+          >
+            <Bell size={19} /> Notifications
+          </button>
+          <button
+            className={page === "assistant" ? "nav-item active" : "nav-item"}
+            aria-current={page === "assistant" ? "page" : undefined}
+            onClick={() => changePage("assistant")}
+          >
+            <Bot size={19} /> Agriculture Assistant
+          </button>
+          <button
+            className={page === "analytics" ? "nav-item active" : "nav-item"}
+            aria-current={page === "analytics" ? "page" : undefined}
+            onClick={() => changePage("analytics")}
+          >
+            <Activity size={19} /> Disease Analytics
+          </button>
+          <button
+            className={page === "settings" ? "nav-item active" : "nav-item"}
+            aria-current={page === "settings" ? "page" : undefined}
+            onClick={() => changePage("settings")}
+          >
+            <Settings2 size={19} /> Profile & Settings
           </button>
         </nav>
 
@@ -968,16 +1360,150 @@ function App() {
 
           <div className="breadcrumb">
             Workspace <span>/</span> {
-              page === "overview" ? "Overview" :
-              page === "detection" ? "AI Detection" :
+              page === "overview" ? "Dashboard" :
+              page === "detection" ? "Disease Detection" :
               page === "history" ? "Scan History" :
-              page === "outbreak" ? "Outbreak Intelligence" : "Plant Tracking"
+              page === "comparison" ? "Plant Health Comparison" :
+              page === "calendar" ? "Crop Care Calendar" :
+              page === "notifications" ? "Notifications" :
+              page === "assistant" ? "Agriculture Assistant" :
+              page === "analytics" ? "Disease Analytics" :
+              page === "settings" ? "Profile & Settings" :
+              page === "outbreak" ? "Outbreak Intelligence" : "Plant Care & Progress"
             }
           </div>
 
-          <div className={`connection ${connected ? "online" : "offline"}`}>
+          <div className="topbar-search-container" ref={searchContainerRef}>
+            <form
+              className="topbar-search"
+              role="search"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (searchResults.length) {
+                  selectGlobalSearchResult(searchResults[0]);
+                } else if (searchQuery.trim()) {
+                  setDiseaseAlertsOnly(false);
+                  changePage("history");
+                } else {
+                  setSearchOpen(true);
+                }
+              }}
+            >
+              <Search size={17} aria-hidden="true" />
+              <input
+                ref={searchInputRef}
+                aria-label="Search scans, plants, diseases, and saved treatments"
+                aria-expanded={searchOpen}
+                aria-controls="global-search-popover"
+                placeholder="Search scans, plants, diseases…"
+                value={searchQuery}
+                onFocus={() => setSearchOpen(true)}
+                onChange={(event) => setSearchQuery(event.target.value)}
+              />
+              <button type="submit" aria-label="Show search results">
+                <ChevronRight size={17} />
+              </button>
+              <kbd className="search-shortcut" aria-hidden="true">Ctrl K</kbd>
+            </form>
+            {searchOpen && (
+              <div
+                className="global-search-popover"
+                id="global-search-popover"
+                role="region"
+                aria-label="Global search and quick actions"
+              >
+                <div className="search-popover-heading">
+                  <strong>
+                    {searchQuery.trim().length >= 2
+                      ? "Search results"
+                      : "Quick actions"}
+                  </strong>
+                  {searchLoading && <span role="status">Searching…</span>}
+                </div>
+                {searchQuery.trim().length < 2 ? (
+                  <div className="search-quick-actions">
+                    <button type="button" onClick={() => runQuickAction("scan")}>
+                      <Camera size={17} /> Upload image
+                    </button>
+                    <button type="button" onClick={() => runQuickAction("history")}>
+                      <History size={17} /> Scan history
+                    </button>
+                    <button type="button" onClick={() => runQuickAction("plant")}>
+                      <Plus size={17} /> Add a plant
+                    </button>
+                    <button type="button" onClick={() => runQuickAction("comparison")}>
+                      <GitCompareArrows size={17} /> Compare scans
+                    </button>
+                  </div>
+                ) : searchError ? (
+                  <p className="search-popover-message" role="alert">{searchError}</p>
+                ) : searchLoading ? null : searchResults.length ? (
+                  <div className="search-result-list" role="list">
+                    {searchResults.map((item) => (
+                      <button
+                        type="button"
+                        className="global-search-result"
+                        key={`${item.type}-${item.id}`}
+                        onClick={() => selectGlobalSearchResult(item)}
+                        role="listitem"
+                      >
+                        <span className="global-search-result-icon" aria-hidden="true">
+                          {item.type === "scan" ? <ScanSearch size={17} /> :
+                            item.type === "plant" ? <Leaf size={17} /> :
+                              item.type === "disease" ? <Stethoscope size={17} /> :
+                                <HeartPulse size={17} />}
+                        </span>
+                        <span className="global-search-result-copy">
+                          <strong>{item.title}</strong>
+                          <small>{item.subtitle}</small>
+                        </span>
+                        <span className="global-search-result-type">
+                          {item.type === "treatment" ? "Saved treatment" : item.type}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="search-popover-message">
+                    {searchLoading
+                      ? "Searching saved application data…"
+                      : "No matching scans, plants, catalog diseases, or saved treatment records."}
+                  </p>
+                )}
+                <div className="search-popover-footer">
+                  Search uses saved CropCare data and the bundled disease catalog.
+                  <span>Esc to close</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            className="notification-button"
+            type="button"
+            aria-label={`View ${notificationUnreadCount} unread notifications`}
+            title="View notifications"
+            onClick={() => {
+              setDiseaseAlertsOnly(false);
+              changePage("notifications");
+            }}
+          >
+            <Bell size={18} />
+            <span>{notificationUnreadCount}</span>
+          </button>
+
+          <div
+            className={`connection ${
+              backendChecked ? (connected ? "online" : "offline") : "checking"
+            }`}
+            role="status"
+          >
             <span className="status-dot" />
-            {connected ? "AI System Online" : "Backend Offline"}
+            {!backendChecked
+              ? "Checking"
+              : connected
+                ? "Online"
+                : "Backend Offline"}
           </div>
         </header>
 
@@ -991,27 +1517,69 @@ function App() {
             </div>
           )}
 
+          <Suspense
+            fallback={
+              <div className="async-page-loading" role="status">
+                <LoaderCircle size={18} className="spin" />
+                Loading page…
+              </div>
+            }
+          >
           {page === "overview" && (
             <>
-              <section className="welcome-section">
-                <div>
+              {dashboardError && (
+                <DataLoadNotice
+                  message={dashboardError}
+                  onRetry={loadDashboard}
+                />
+              )}
+              {dashboardLoading && !dashboardError && (
+                <DataLoadingNotice message="Loading dashboard data…" />
+              )}
+              <section className="dashboard-hero">
+                <div className="dashboard-hero-copy">
                   <div className="eyebrow">
-                    <span /> PLANT HEALTH INTELLIGENCE
+                    <span /> SMART AGRICULTURE, MADE PRACTICAL
                   </div>
-                  <h1>Good day, <span>Grower.</span></h1>
+                  <h1>Detect early.<br /><span>Grow confidently.</span></h1>
                   <p>
-                    Monitor crop health and detect plant diseases using
-                    artificial intelligence.
+                    AI-powered plant health insights to help you spot concerns,
+                    understand your crops, and take informed next steps.
+                  </p>
+                  <div className="dashboard-hero-actions">
+                    <button
+                      className="primary-button"
+                      onClick={() => changePage("detection")}
+                    >
+                      <Camera size={18} /> Start scanning
+                      <ArrowRight size={17} />
+                    </button>
+                    <button
+                      className="hero-secondary-button"
+                      onClick={() => changePage("plants")}
+                    >
+                      Explore plant care
+                    </button>
+                  </div>
+                  <p className="dashboard-hero-note">
+                    <ShieldCheck size={16} />
+                    Predictions are educational insights, not confirmed diagnoses.
                   </p>
                 </div>
-
-                <button
-                  className="primary-button"
-                  onClick={() => changePage("detection")}
-                >
-                  <ScanSearch size={18} /> Start Detection
-                  <ArrowRight size={17} />
-                </button>
+                <div className="dashboard-hero-art" aria-hidden="true">
+                  <div className="hero-orbit hero-orbit-one" />
+                  <div className="hero-orbit hero-orbit-two" />
+                  <div className="hero-leaf-mark">
+                    <Sprout size={112} strokeWidth={1.15} />
+                  </div>
+                  <div className="hero-insight-card">
+                    <span><ShieldCheck size={19} /></span>
+                    <div>
+                      <strong>Healthy crops,<br />stronger tomorrow.</strong>
+                      <small>Care starts with early insight.</small>
+                    </div>
+                  </div>
+                </div>
               </section>
 
               <section className="stats-grid">
@@ -1019,177 +1587,332 @@ function App() {
                   icon={<Activity />}
                   label="Total Scans"
                   value={total}
-                  note="All recorded predictions"
+                  note="Recorded AI predictions"
+                  sparklineData={sparklineData}
+                  sparklineKey="total"
+                  sparklineColor="#25845a"
                 />
                 <StatCard
                   icon={<ShieldCheck />}
-                  label="Healthy Results"
+                  label="Healthy Classifications"
                   value={healthy}
-                  note="Plants classified as healthy"
+                  note="Scans classified as healthy"
+                  sparklineData={sparklineData}
+                  sparklineKey="healthy"
+                  sparklineColor="#25845a"
                 />
                 <StatCard
                   icon={<AlertTriangle />}
-                  label="Disease Detected"
+                  label="Disease Classifications"
                   value={diseased}
-                  note="Disease classifications"
+                  note="Scans flagged for review"
+                  sparklineData={sparklineData}
+                  sparklineKey="diseased"
+                  sparklineColor="#e39a2d"
                 />
                 <StatCard
                   icon={<Sprout />}
-                  label="Registered Plants"
+                  label="Tracked Plants"
                   value={plants.length}
-                  note="Plant profiles being tracked"
+                  note="Saved plant profiles"
                 />
               </section>
 
-              <section className="panel" style={{ marginBottom: "22px" }}>
-                <div className="panel-heading">
-                  <div>
-                    <h3>Plant Health Overview</h3>
-                    <p>Based on the latest scan assigned to each plant profile</p>
-                  </div>
-                  <div className="quick-icon">
-                    <Leaf size={20} />
-                  </div>
-                </div>
-
-                <div className="stats-grid">
-                  <StatCard
-                    icon={<Sprout />}
-                    label="Registered Plants"
-                    value={plants.length}
-                    note="All saved plant profiles"
-                  />
-                  <StatCard
-                    icon={<ShieldCheck />}
-                    label="Latest Scan Healthy"
-                    value={healthyPlants}
-                    note="Plants whose latest assigned scan is healthy"
-                  />
-                  <StatCard
-                    icon={<AlertTriangle />}
-                    label="Latest Scan Shows Disease"
-                    value={diseasedPlants}
-                    note="Plants whose latest assigned scan shows disease"
-                  />
-                  <StatCard
-                    icon={<Activity />}
-                    label="Not Yet Scanned"
-                    value={plantsWithoutScans}
-                    note="Registered plants without an assigned scan"
-                  />
-                </div>
-
-                <p className="quality-separation">
-                  These counts describe AI scan classifications, not confirmed
-                  agricultural diagnoses. Plants without an assigned scan are
-                  not included in the healthy or disease counts.
-                </p>
-              </section>
-
-              <section className="dashboard-grid">
-                <div className="panel chart-panel">
-                  <div className="panel-heading">
+              <section className="dashboard-grid dashboard-overview-grid">
+                <div className="panel chart-panel health-chart-panel">
+                  <div className="panel-heading analytics-heading">
                     <div>
-                      <h3>Prediction Activity</h3>
-                      <p>Confidence scores from recent scans</p>
+                      <h3>Plant Health Overview</h3>
+                      <p>Daily scan classifications from recorded history</p>
                     </div>
-                    <span className="panel-tag">RECENT</span>
+                    <label className="chart-range-control">
+                      <span className="visually-hidden">Chart date range</span>
+                      <select
+                        aria-label="Select chart date range"
+                        value={chartRangeDays}
+                        onChange={(event) =>
+                          setChartRangeDays(Number(event.target.value))
+                        }
+                      >
+                        <option value={7}>Last 7 days</option>
+                        <option value={30}>Last 30 days</option>
+                        <option value={90}>Last 90 days</option>
+                      </select>
+                    </label>
                   </div>
 
-                  {chartData.length > 0 ? (
+                  {healthTrendData.length > 0 ? (
                     <div className="chart-area">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={chartData}>
-                          <defs>
-                            <linearGradient
-                              id="confidenceFill"
-                              x1="0"
-                              y1="0"
-                              x2="0"
-                              y2="1"
-                            >
-                              <stop
-                                offset="0%"
-                                stopColor="#3d9567"
-                                stopOpacity={0.25}
-                              />
-                              <stop
-                                offset="95%"
-                                stopColor="#3d9567"
-                                stopOpacity={0}
-                              />
-                            </linearGradient>
-                          </defs>
-
-                          <CartesianGrid
-                            strokeDasharray="3 3"
-                            vertical={false}
-                            stroke="#e9eee9"
-                          />
-                          <XAxis
-                            dataKey="scan"
-                            tickLine={false}
-                            axisLine={false}
-                          />
-                          <YAxis
-                            domain={[0, 100]}
-                            tickLine={false}
-                            axisLine={false}
-                          />
-                          <Tooltip />
-                          <Area
-                            type="monotone"
-                            dataKey="confidence"
-                            stroke="#39875d"
-                            strokeWidth={3}
-                            fill="url(#confidenceFill)"
-                          />
-                        </AreaChart>
-                      </ResponsiveContainer>
+                      <Suspense
+                        fallback={
+                          <div className="chart-loading" role="status">
+                            Loading chart…
+                          </div>
+                        }
+                      >
+                        <DashboardCharts
+                          variant="trend"
+                          data={healthTrendData}
+                        />
+                      </Suspense>
                     </div>
                   ) : (
                     <div className="empty-chart">
-                      <Activity size={30} />
-                      <p>Your prediction chart will appear here.</p>
-                      <span>Upload your first leaf image to begin.</span>
+                      <HeartPulse size={30} />
+                      <p>
+                        {history.length
+                          ? `No dated scans in the last ${chartRangeDays} days.`
+                          : "Plant health activity will appear here."}
+                      </p>
+                      <span>
+                        {history.length
+                          ? "Choose a wider date range to view older activity."
+                          : "Complete a scan to start building your history."}
+                      </span>
                     </div>
                   )}
+                  <p className="quality-separation">
+                    Counts reflect AI scan classifications only. They are not
+                    verified diagnoses or measures of model accuracy.
+                  </p>
                 </div>
 
-                <div className="panel quick-panel">
+                <div className="panel latest-scan-panel">
                   <div className="panel-heading">
                     <div>
-                      <h3>Quick Detection</h3>
-                      <p>Start a new plant scan</p>
+                      <h3>Latest scan</h3>
+                      <p>Most recent recorded prediction</p>
                     </div>
                     <div className="quick-icon">
-                      <ImagePlus size={21} />
+                      <History size={20} />
                     </div>
                   </div>
 
-                  <div className="quick-illustration">
-                    <Sprout size={65} strokeWidth={1.2} />
+                  {latestScan ? (
+                    <>
+                      <div className="latest-scan-summary">
+                        <span
+                          className={`latest-scan-icon ${
+                            isHealthyClassification(latestScan.disease)
+                              ? "healthy"
+                              : "diseased"
+                          }`}
+                        >
+                          <Leaf size={21} />
+                        </span>
+                        <div>
+                          <strong>{latestScan.crop || "Plant scan"}</strong>
+                          <span>{latestScan.date_time}</span>
+                        </div>
+                      </div>
+                      <p className="latest-scan-condition">
+                        {latestScan.disease}
+                      </p>
+                      <div className="latest-scan-confidence">
+                        <span>Model confidence</span>
+                        <strong>{latestScan.confidence}</strong>
+                      </div>
+                      <div
+                        className="latest-confidence-track"
+                        role="img"
+                        aria-label={`Model confidence ${latestScan.confidence}`}
+                      >
+                        <span style={{ width: `${latestConfidenceWidth}%` }} />
+                      </div>
+                      <button
+                        className="outline-button full-button"
+                        onClick={() => changePage("history")}
+                      >
+                        View scan history <ArrowRight size={16} />
+                      </button>
+                    </>
+                  ) : (
+                    <div className="latest-scan-empty">
+                      <ImagePlus size={30} />
+                      <strong>No scan results yet</strong>
+                      <span>Your latest AI result will show here.</span>
+                      <button
+                        className="outline-button"
+                        onClick={() => changePage("detection")}
+                      >
+                        Start a scan <ArrowRight size={16} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="tracked-health-summary">
+                    <span>Latest assigned scan by plant</span>
+                    <div>
+                      <strong>{healthyPlants}</strong> healthy
+                      <i aria-hidden="true" />
+                      <strong>{diseasedPlants}</strong> showing disease
+                    </div>
+                    <small>
+                      {plantsWithoutScans} tracked{" "}
+                      {plantsWithoutScans === 1 ? "plant has" : "plants have"}{" "}
+                      no assigned scan.
+                    </small>
                   </div>
+                </div>
+              </section>
 
-                  <h4>Check your crop health</h4>
-                  <p>
-                    Upload a clear photo of a plant leaf and let the AI model
-                    analyze it.
-                  </p>
-
+              <section className="quick-actions-section">
+                <div className="section-title-row">
+                  <div>
+                    <h2>Quick Actions</h2>
+                    <p>Jump into the tools you use most.</p>
+                  </div>
+                </div>
+                <div className="quick-actions-grid">
                   <button
-                    className="outline-button"
+                    className="action-card action-scan"
                     onClick={() => changePage("detection")}
                   >
-                    Open AI Detection <ArrowRight size={17} />
+                    <span className="action-icon"><Camera size={21} /></span>
+                    <span><strong>Scan a plant</strong><small>Check a leaf with AI</small></span>
+                    <ArrowRight size={17} />
+                  </button>
+                  <button
+                    className="action-card action-outbreak"
+                    onClick={() => changePage("outbreak")}
+                  >
+                    <span className="action-icon"><CloudSun size={21} /></span>
+                    <span><strong>Check outbreaks</strong><small>Review disease signals</small></span>
+                    <ArrowRight size={17} />
+                  </button>
+                  <button
+                    className="action-card action-treatment"
+                    onClick={() => changePage("plants")}
+                  >
+                    <span className="action-icon"><Stethoscope size={21} /></span>
+                    <span><strong>Explore treatment guidance</strong><small>Select a plant and scan</small></span>
+                    <ArrowRight size={17} />
+                  </button>
+                  <button
+                    className="action-card action-progress"
+                    onClick={() => changePage("plants")}
+                  >
+                    <span className="action-icon"><Sprout size={21} /></span>
+                    <span><strong>Track plant progress</strong><small>Open a plant health record</small></span>
+                    <ArrowRight size={17} />
                   </button>
                 </div>
+              </section>
+
+              <section className="dashboard-insights-section">
+                <div className="section-title-row">
+                  <div>
+                    <h2>AI Insights</h2>
+                    <p>Patterns found in recorded scan data.</p>
+                  </div>
+                </div>
+                <div className="dashboard-insights-grid">
+                  {dashboardInsights.mostScannedCrop && (
+                    <article className="insight-card">
+                      <span className="insight-card-icon insight-crop">
+                        <Leaf size={19} />
+                      </span>
+                      <div>
+                        <span>Most scanned crop</span>
+                        <strong>{dashboardInsights.mostScannedCrop.label}</strong>
+                        <small>
+                          {dashboardInsights.mostScannedCrop.count} recorded{" "}
+                          {dashboardInsights.mostScannedCrop.count === 1
+                            ? "scan"
+                            : "scans"}
+                        </small>
+                      </div>
+                    </article>
+                  )}
+                  {dashboardInsights.mostFrequentDisease && (
+                    <article className="insight-card">
+                      <span className="insight-card-icon insight-disease">
+                        <AlertTriangle size={19} />
+                      </span>
+                      <div>
+                        <span>Most frequent disease classification</span>
+                        <strong>
+                          {dashboardInsights.mostFrequentDisease.label}
+                        </strong>
+                        <small>
+                          {dashboardInsights.mostFrequentDisease.count} recorded{" "}
+                          {dashboardInsights.mostFrequentDisease.count === 1
+                            ? "classification"
+                            : "classifications"}
+                        </small>
+                      </div>
+                    </article>
+                  )}
+                  {dashboardInsights.datedScanCount > 0 && (
+                    <article className="insight-card">
+                      <span className="insight-card-icon insight-activity">
+                        <Activity size={19} />
+                      </span>
+                      <div>
+                        <span>Recent scan activity</span>
+                        <strong>
+                          {dashboardInsights.recentScanCount}{" "}
+                          {dashboardInsights.recentScanCount === 1
+                            ? "scan"
+                            : "scans"}
+                        </strong>
+                        <small>Within the last 7 calendar days</small>
+                      </div>
+                    </article>
+                  )}
+                  {dashboardInsights.datedScanCount === 0 &&
+                    !dashboardInsights.mostScannedCrop && (
+                      <div className="insight-empty">
+                        Complete scans to see data-backed crop and disease
+                        patterns here.
+                      </div>
+                    )}
+                  <article className="insight-card system-status-card">
+                    <span
+                      className={`insight-card-icon system-status-icon ${
+                        !backendChecked
+                          ? "checking"
+                          : connected
+                            ? "online"
+                            : "offline"
+                      }`}
+                    >
+                      <Activity size={19} />
+                    </span>
+                    <div className="system-status-content">
+                      <span>System status</span>
+                      <strong>Backend API</strong>
+                      <small
+                        className={`system-status-label ${
+                          !backendChecked
+                            ? "checking"
+                            : connected
+                              ? "online"
+                              : "offline"
+                        }`}
+                      >
+                        {!backendChecked
+                          ? "Checking connection"
+                          : connected
+                            ? "Reachable"
+                            : "Unavailable"}
+                      </small>
+                      <small>
+                        Last successful scan:{" "}
+                        {history[0]?.date_time || "No completed scans"}
+                      </small>
+                    </div>
+                  </article>
+                </div>
+                <p className="quality-separation">
+                  AI classifications are informational and do not confirm a
+                  diagnosis. Backend health indicates API reachability only.
+                </p>
               </section>
 
               <section className="panel recent-panel">
                 <div className="panel-heading">
                   <div>
-                    <h3>Recent Scans</h3>
+                    <h3>Recent Activity</h3>
                     <p>Your latest plant health predictions</p>
                   </div>
 
@@ -1201,7 +1924,30 @@ function App() {
                   </button>
                 </div>
 
-                <HistoryTable records={history.slice(0, 5)} />
+                <HistoryTable
+                  records={filteredHistory.slice(0, 5)}
+                  emptyMessage={normalizedSearch || diseaseAlertsOnly ? "No recent scans match these filters." : undefined}
+                />
+              </section>
+
+              <section className="dashboard-promo">
+                <div className="promo-plant-art" aria-hidden="true">
+                  <Sprout size={70} strokeWidth={1.2} />
+                </div>
+                <div>
+                  <span className="promo-eyebrow">GROW WITH CONFIDENCE</span>
+                  <h2>Smarter plant care starts with better records.</h2>
+                  <p>
+                    Keep scans, observations, and care activity together in
+                    your plant health records.
+                  </p>
+                </div>
+                <button
+                  className="promo-button"
+                  onClick={() => changePage("plants")}
+                >
+                  Explore plant care <ArrowRight size={16} />
+                </button>
               </section>
             </>
           )}
@@ -1278,8 +2024,21 @@ function App() {
                   </div>
 
                   <label
-                    className="upload-zone"
+                    className={`upload-zone ${dragActive ? "is-dragging" : ""}`}
                     htmlFor="leaf-image-input"
+                    onDragEnter={(event) => {
+                      event.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragOver={(event) => {
+                      event.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={(event) => {
+                      event.preventDefault();
+                      setDragActive(false);
+                    }}
+                    onDrop={dropImage}
                   >
                     {preview ? (
                       <img
@@ -1299,19 +2058,43 @@ function App() {
                     )}
                   </label>
 
-                  <input
-                    id="leaf-image-input"
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/png,image/jpeg,image/jpg"
-                    onChange={chooseImage}
-                    hidden
-                  />
-
                   {selectedFile && (
                     <p className="file-name">
                       <CheckCircle2 size={16} /> {selectedFile.name}
                     </p>
+                  )}
+
+                  {selectedFile && (
+                    <div className="upload-file-actions">
+                      <button
+                        className="outline-button quality-retake-button"
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        Retake or replace photo
+                      </button>
+                      <button
+                        className="text-button upload-remove-button"
+                        type="button"
+                        onClick={removeSelectedImage}
+                      >
+                        <X size={15} /> Remove image
+                      </button>
+                    </div>
+                  )}
+
+                  {loading && uploadProgress !== null && (
+                    <div className="upload-progress" role="status">
+                      <div className="upload-progress-copy">
+                        <span>Uploading image</span>
+                        <strong>{uploadProgress}%</strong>
+                      </div>
+                      <progress
+                        max="100"
+                        value={uploadProgress}
+                        aria-label="Image upload progress"
+                      />
+                    </div>
                   )}
 
                   {qualityChecking && (
@@ -1357,16 +2140,6 @@ function App() {
                     </div>
                   )}
 
-                  {selectedFile && (
-                    <button
-                      className="outline-button quality-retake-button"
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      Retake or replace photo
-                    </button>
-                  )}
-
                   <button
                     className="primary-button full-button"
                     disabled={
@@ -1381,7 +2154,9 @@ function App() {
                     {loading ? (
                       <>
                         <LoaderCircle className="spin" size={19} />
-                        Analyzing Image...
+                        {uploadProgress !== null && uploadProgress < 100
+                          ? `Uploading image ${uploadProgress}%...`
+                          : "Analyzing Image..."}
                       </>
                     ) : (
                       <>
@@ -1577,6 +2352,15 @@ function App() {
                         </div>
                       )}
 
+                      <button
+                        type="button"
+                        className="report-download-btn"
+                        onClick={downloadScanReport}
+                      >
+                        <Download size={17} />
+                        Download scan report (PDF)
+                      </button>
+
                       <p className="disclaimer">
                         This AI result is an educational aid, not a
                         professional agricultural diagnosis.
@@ -1615,6 +2399,17 @@ function App() {
                   </div>
                   <h1>Scan <span>History</span></h1>
                   <p>Review your previously analyzed plant images.</p>
+                  {diseaseAlertsOnly && (
+                    <p className="history-filter-note" role="status">
+                      Showing disease-classified scans.
+                      <button
+                        type="button"
+                        onClick={() => setDiseaseAlertsOnly(false)}
+                      >
+                        Show all scans
+                      </button>
+                    </p>
+                  )}
                 </div>
 
                 <div className="history-actions">
@@ -1635,20 +2430,77 @@ function App() {
               </section>
 
               <section className="panel history-full-panel">
+                {historyError && (
+                  <DataLoadNotice
+                    message={historyError}
+                    onRetry={loadHistory}
+                  />
+                )}
                 <div className="panel-heading">
                   <div>
-                    <h3>All Predictions</h3>
-                    <p>{history.length} recorded scans</p>
+                    <h3>
+                      {diseaseAlertsOnly
+                        ? "Disease-classified scans"
+                        : normalizedSearch
+                          ? "Search results"
+                          : "All Predictions"}
+                    </h3>
+                    <p>
+                      {diseaseAlertsOnly
+                        ? `${filteredHistory.length} disease-classified ${
+                          filteredHistory.length === 1 ? "scan" : "scans"
+                        }`
+                        : normalizedSearch
+                          ? `${filteredHistory.length} matching scans`
+                          : `${history.length} recorded scans`}
+                    </p>
                   </div>
                   <div className="history-count">
-                    <History size={18} /> {history.length}
+                    <History size={18} /> {filteredHistory.length}
                   </div>
                 </div>
 
-                <HistoryTable records={history} />
+                {historyLoading && history.length === 0 ? (
+                  <DataLoadingNotice message="Loading scan history…" />
+                ) : !historyError || history.length > 0 ? (
+                  <HistoryTable
+                    records={filteredHistory}
+                    emptyMessage={
+                      normalizedSearch || diseaseAlertsOnly
+                        ? "No scans match these filters."
+                        : undefined
+                    }
+                  />
+                ) : null}
               </section>
             </>
           )}
+
+          {page === "comparison" && (
+            <PlantHealthComparison
+              history={history}
+              currentResult={result}
+              preview={preview}
+            />
+          )}
+
+          {page === "calendar" && <CropCareCalendar />}
+          {page === "notifications" && (
+            <NotificationCenter
+              onUnreadCountChange={setNotificationUnreadCount}
+            />
+          )}
+          {page === "assistant" && (
+            <AgricultureAssistant
+              key={assistantPrompt}
+              history={history}
+              initialQuestion={assistantPrompt}
+            />
+          )}
+          {page === "analytics" && (
+            <DiseaseAnalytics history={history} />
+          )}
+          {page === "settings" && <UserSettings />}
 
           {page === "outbreak" && <OutbreakIntelligence />}
 
@@ -1690,6 +2542,7 @@ function App() {
                     <label>
                       <strong>Plant name</strong>
                       <input
+                        ref={plantNameInputRef}
                         className="plant-input"
                         value={plantName}
                         onChange={(event) =>
@@ -1740,7 +2593,15 @@ function App() {
                     </div>
                   </div>
 
-                  {plants.length === 0 ? (
+                  {plantsError && (
+                    <DataLoadNotice
+                      message={plantsError}
+                      onRetry={loadPlants}
+                    />
+                  )}
+                  {plantsDataLoading && plants.length === 0 ? (
+                    <DataLoadingNotice message="Loading plant profiles…" />
+                  ) : plants.length === 0 && !plantsError ? (
                     <div className="empty-history">
                       <Leaf size={30} />
                       <h3>No plant profiles yet</h3>
@@ -1748,7 +2609,7 @@ function App() {
                         Create your first plant profile to begin tracking.
                       </p>
                     </div>
-                  ) : (
+                  ) : plants.length > 0 ? (
                     <div style={{ display: "grid", gap: "10px" }}>
                       {plants.map((plant) => (
                         <div
@@ -1803,7 +2664,7 @@ function App() {
                         </div>
                       ))}
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </section>
 
@@ -2171,6 +3032,7 @@ function App() {
               )}
             </>
           )}
+          </Suspense>
 
           <footer className="footer">
             <span>© 2026 CropCare AI</span>
@@ -2184,7 +3046,15 @@ function App() {
   );
 }
 
-function StatCard({ icon, label, value, note }) {
+function StatCard({
+  icon,
+  label,
+  value,
+  note,
+  sparklineData,
+  sparklineKey,
+  sparklineColor
+}) {
   return (
     <div className="stat-card">
       <div className="stat-top">
@@ -2194,18 +3064,58 @@ function StatCard({ icon, label, value, note }) {
       <h2>{value}</h2>
       <h4>{label}</h4>
       <p>{note}</p>
+      {sparklineData?.length > 1 && sparklineKey && (
+        <div className="stat-trend">
+          <div className="stat-sparkline" aria-hidden="true">
+            <Suspense fallback={null}>
+              <DashboardCharts
+                variant="sparkline"
+                data={sparklineData}
+                dataKey={sparklineKey}
+                color={sparklineColor}
+              />
+            </Suspense>
+          </div>
+          <span>Recent {sparklineData.length} scan days</span>
+        </div>
+      )}
     </div>
   );
 }
 
-function HistoryTable({ records }) {
+function DataLoadNotice({ message, onRetry }) {
+  return (
+    <div className="data-load-notice" role="alert">
+      <AlertTriangle size={18} aria-hidden="true" />
+      <span>{message}</span>
+      <button
+        className="outline-button"
+        type="button"
+        onClick={onRetry}
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
+function DataLoadingNotice({ message }) {
+  return (
+    <div className="data-load-loading" role="status">
+      <LoaderCircle size={18} className="spin" aria-hidden="true" />
+      <span>{message}</span>
+    </div>
+  );
+}
+
+function HistoryTable({ records, emptyMessage }) {
   if (!records.length) {
     return (
       <div className="empty-history">
         <History size={30} />
-        <h3>No scans yet</h3>
+        <h3>{emptyMessage ? "No matching scans" : "No scans yet"}</h3>
         <p>
-          Your plant disease detection history will appear here.
+          {emptyMessage || "Your plant disease detection history will appear here."}
         </p>
       </div>
     );

@@ -17,7 +17,7 @@ import numpy as np
 import tensorflow as tf
 
 from PIL import Image, ImageFilter, UnidentifiedImageError
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -26,6 +26,17 @@ from database import (
     ensure_schema_current,
     save_prediction,
     get_history,
+    get_care_tasks,
+    create_care_task,
+    update_care_task,
+    delete_care_task,
+    get_notifications,
+    set_notification_state,
+    mark_all_notifications_read,
+    clear_all_notifications,
+    get_app_settings,
+    save_app_settings,
+    search_treatment_records,
     get_outbreak_scan_records,
     clear_history,
     create_plant,
@@ -72,6 +83,7 @@ MODEL_PATH = PROJECT_ROOT / "models" / "cropcare_mobilenet_best.keras"
 CLASS_NAMES_PATH = PROJECT_ROOT / "models" / "class_names.json"
 
 logger = logging.getLogger(__name__)
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 # ==========================================
@@ -483,7 +495,7 @@ async def predict(file: UploadFile = File(...)):
             detail="Please upload a JPG or PNG image."
         )
 
-    image_bytes = await file.read()
+    image_bytes = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
 
     if not image_bytes:
         raise HTTPException(
@@ -491,7 +503,7 @@ async def predict(file: UploadFile = File(...)):
             detail="The uploaded image is empty."
         )
 
-    if len(image_bytes) > 10 * 1024 * 1024:
+    if len(image_bytes) > MAX_IMAGE_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
             detail="Image size must be less than 10 MB."
@@ -619,12 +631,13 @@ async def predict(file: UploadFile = File(...)):
     except HTTPException:
         raise
 
-    except Exception as error:
+    except Exception:
 
+        logger.exception("Plant disease prediction failed.")
         raise HTTPException(
             status_code=500,
-            detail=f"Prediction failed: {str(error)}"
-        )
+            detail="Prediction could not be completed. Please try again."
+        ) from None
 
 
 # ==========================================
@@ -651,6 +664,78 @@ def prediction_history():
     return {
         "total": len(records),
         "records": records
+    }
+
+
+@app.get("/api/search")
+def global_search(query: str = Query(min_length=2, max_length=100)):
+    normalized_query = " ".join(query.lower().split())
+    if len(normalized_query) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="Enter at least two characters to search.",
+        )
+
+    scans = [
+        {
+            "id": scan["id"],
+            "type": "scan",
+            "title": f'{scan["crop"] or "Unknown crop"} — {scan["disease"] or "Unknown condition"}',
+            "subtitle": f'Scan #{scan["id"]} · {scan["date_time"] or "Date unavailable"}',
+            "search_text": normalized_query,
+        }
+        for scan in prediction_history()["records"]
+        if normalized_query in " ".join(
+            str(scan.get(field) or "").lower()
+            for field in ("crop", "disease", "date_time")
+        )
+    ][:8]
+    plants = [
+        {
+            "id": plant["id"],
+            "type": "plant",
+            "title": plant["plant_name"],
+            "subtitle": plant["crop"],
+            "plant_name": plant["plant_name"],
+            "crop": plant["crop"],
+        }
+        for plant in list_plants()
+        if normalized_query in " ".join(
+            str(plant.get(field) or "").lower()
+            for field in ("plant_name", "crop")
+        )
+    ][:8]
+    diseases = [
+        {
+            "id": name,
+            "type": "disease",
+            "title": name,
+            "subtitle": str(information.get("symptoms") or "Disease catalog entry"),
+        }
+        for name, information in DISEASE_INFO.items()
+        if normalized_query in f"{name} {information.get('symptoms', '')}".lower()
+    ][:8]
+    treatments = [
+        {
+            **treatment,
+            "type": "treatment",
+            "title": treatment["treatment_name"],
+            "subtitle": (
+                f'Saved record for {treatment["plant_name"] or "unassigned plant"}'
+                f' · {treatment["details"]}'
+            ),
+        }
+        for treatment in search_treatment_records(normalized_query)
+    ]
+
+    return {
+        "results": scans + plants + diseases + treatments,
+        "counts": {
+            "scans": len(scans),
+            "plants": len(plants),
+            "diseases": len(diseases),
+            "treatments": len(treatments),
+        },
     }
 
 
@@ -709,8 +794,291 @@ class EnvironmentalRiskRequest(BaseModel):
     scan_id: int | None = None
 
 
+class CareTaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    crop: str = Field(default="", max_length=100)
+    task_type: Literal[
+        "watering",
+        "fertilizing",
+        "pruning",
+        "inspection",
+        "disease_prevention",
+        "other",
+    ]
+    due_at_utc: datetime
+    description: str = Field(default="", max_length=2000)
+
+
+class CareTaskUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    crop: str | None = Field(default=None, max_length=100)
+    task_type: Literal[
+        "watering",
+        "fertilizing",
+        "pruning",
+        "inspection",
+        "disease_prevention",
+        "other",
+    ] | None = None
+    due_at_utc: datetime | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    completed: bool | None = None
+
+
+class NotificationReadUpdate(BaseModel):
+    is_read: bool
+
+
+class AgricultureQuestion(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    scan_id: int | None = Field(default=None, gt=0)
+
+
+class AppSettingsUpdate(BaseModel):
+    display_name: str | None = Field(default=None, max_length=80)
+    preferred_crop: str | None = Field(default=None, max_length=100)
+    location_preference: str | None = Field(default=None, max_length=120)
+    notifications_enabled: bool | None = None
+    scan_notifications: bool | None = None
+    care_reminders: bool | None = None
+
+
 def get_weather_provider() -> WeatherProvider:
     return OpenMeteoProvider()
+
+
+@app.get("/api/care-tasks")
+def list_care_tasks():
+    return {"tasks": get_care_tasks()}
+
+
+@app.post("/api/care-tasks")
+def add_care_task(task: CareTaskCreate):
+    try:
+        stored = create_care_task(
+            {
+                **task.model_dump(exclude={"due_at_utc"}),
+                "due_at_utc": task.due_at_utc.isoformat(),
+            }
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"success": True, "task": stored}
+
+
+@app.patch("/api/care-tasks/{task_id}")
+def edit_care_task(task_id: int, task: CareTaskUpdate):
+    if task_id < 1:
+        raise HTTPException(status_code=422, detail="Task ID must be positive.")
+    fields = task.model_dump(exclude_unset=True)
+    if "due_at_utc" in fields and fields["due_at_utc"] is not None:
+        fields["due_at_utc"] = fields["due_at_utc"].isoformat()
+    try:
+        stored = update_care_task(task_id, fields)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Crop care task not found.")
+    return {"success": True, "task": stored}
+
+
+@app.delete("/api/care-tasks/{task_id}")
+def remove_care_task(task_id: int):
+    if task_id < 1:
+        raise HTTPException(status_code=422, detail="Task ID must be positive.")
+    if not delete_care_task(task_id):
+        raise HTTPException(status_code=404, detail="Crop care task not found.")
+    return {"success": True, "task_id": task_id}
+
+
+@app.get("/api/notifications")
+def list_notifications():
+    settings = get_app_settings()
+    notifications = get_notifications(
+        include_scans=(
+            settings["notifications_enabled"] and settings["scan_notifications"]
+        ),
+        include_care_tasks=(
+            settings["notifications_enabled"] and settings["care_reminders"]
+        ),
+    )
+    return {
+        "notifications": notifications,
+        "unread_count": sum(not item["is_read"] for item in notifications),
+    }
+
+
+@app.patch("/api/notifications/{source_type}/{source_id}")
+def update_notification(
+    source_type: Literal["scan", "care_task"],
+    source_id: int,
+    update: NotificationReadUpdate,
+):
+    try:
+        set_notification_state(
+            source_type,
+            source_id,
+            is_read=update.is_read,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"success": True}
+
+
+@app.post("/api/notifications/read-all")
+def read_all_notifications():
+    settings = get_app_settings()
+    return {
+        "success": True,
+        "updated_count": mark_all_notifications_read(
+            include_scans=(
+                settings["notifications_enabled"] and settings["scan_notifications"]
+            ),
+            include_care_tasks=(
+                settings["notifications_enabled"] and settings["care_reminders"]
+            ),
+        ),
+    }
+
+
+@app.delete("/api/notifications")
+def clear_notifications():
+    settings = get_app_settings()
+    return {
+        "success": True,
+        "cleared_count": clear_all_notifications(
+            include_scans=(
+                settings["notifications_enabled"] and settings["scan_notifications"]
+            ),
+            include_care_tasks=(
+                settings["notifications_enabled"] and settings["care_reminders"]
+            ),
+        ),
+    }
+
+
+@app.post("/api/agriculture-assistant")
+def ask_agriculture_assistant(request: AgricultureQuestion):
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(
+            status_code=422,
+            detail="Enter a question about a recorded scan or disease.",
+        )
+
+    scan = None
+    if request.scan_id is not None:
+        scan = next(
+            (record for record in get_history() if record[0] == request.scan_id),
+            None,
+        )
+        if scan is None:
+            raise HTTPException(
+                status_code=404,
+                detail="The selected scan was not found in history.",
+            )
+
+    if scan is not None:
+        scan_id, date_time, crop, disease, confidence, _plant_id = scan
+        information = get_disease_information(disease) or {}
+        details = [
+            f"Scan #{scan_id} on {date_time}: the model classified "
+            f"{crop or 'an unknown crop'} as {disease} at {confidence} confidence."
+        ]
+        if information.get("symptoms"):
+            details.append(
+                f"The disease information catalog lists these symptoms: "
+                f"{information['symptoms']}"
+            )
+        if information.get("description"):
+            details.append(
+                f"Catalog description: {information['description']}"
+            )
+        try:
+            recommendations = evaluate_recommendations(
+                crop,
+                disease,
+                confidence,
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail="The selected scan has invalid recommendation data.",
+            ) from error
+        if recommendations["status"] == "available":
+            details.append(
+                "Verified recommendations: "
+                + " ".join(
+                    item["content"]
+                    for item in recommendations["recommendations"]
+                )
+            )
+        else:
+            details.append(
+                "No verified treatment recommendations are available for this scan."
+            )
+        sources = ["Saved scan history", "Disease information catalog"]
+        if recommendations["status"] == "available":
+            sources.append(TREATMENT_CATALOG_VERSION)
+    else:
+        normalized_question = " ".join(question.lower().split())
+        match = next(
+            (
+                (name, information)
+                for name, information in DISEASE_INFO.items()
+                if " ".join(name.lower().split()) in normalized_question
+            ),
+            None,
+        )
+        if match is None:
+            return {
+                "mode": "offline_catalog",
+                "answer": (
+                    "The offline assistant only answers from the current "
+                    "disease-information catalog and saved scans. It did not "
+                    "find a matching disease entry. Select a scan or ask about "
+                    "a disease listed in your scan history."
+                ),
+                "sources": [],
+                "disclaimer": RECOMMENDATION_DIAGNOSIS_DISCLAIMER,
+            }
+        disease, information = match
+        symptom_text = information.get("symptoms")
+        answer = (
+            f"The disease information catalog lists {disease}."
+            + (
+                f" Reported symptoms: {symptom_text}"
+                if symptom_text
+                else " No symptom details are available in the catalog."
+            )
+        )
+        return {
+            "mode": "offline_catalog",
+            "answer": answer,
+            "sources": ["Disease information catalog"],
+            "disclaimer": RECOMMENDATION_DIAGNOSIS_DISCLAIMER,
+        }
+
+    return {
+        "mode": "offline_catalog",
+        "answer": " ".join(details),
+        "sources": sources,
+        "disclaimer": RECOMMENDATION_DIAGNOSIS_DISCLAIMER,
+    }
+
+
+@app.get("/api/settings")
+def read_app_settings():
+    return get_app_settings()
+
+
+@app.put("/api/settings")
+def update_app_settings(settings: AppSettingsUpdate):
+    fields = settings.model_dump(exclude_unset=True)
+    try:
+        return save_app_settings(fields)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 # CREATE PLANT PROFILE

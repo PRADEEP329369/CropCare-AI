@@ -137,24 +137,12 @@ function App() {
   const fileInputRef = useRef(null);
   const qualityCheckId = useRef(0);
 
-  useEffect(() => {
-    checkBackend();
-    loadDashboard();
-    loadHistory();
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (preview) URL.revokeObjectURL(preview);
-    };
-  }, [preview]);
-
   const checkBackend = async () => {
     try {
       await axios.get(`${API}/api/health`);
-      setConnected(true);
+      return true;
     } catch {
-      setConnected(false);
+      return false;
     }
   };
 
@@ -178,6 +166,20 @@ function App() {
       console.error("History error:", err);
     }
   };
+
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      checkBackend().then(setConnected);
+      loadDashboard();
+      loadHistory();
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (preview) URL.revokeObjectURL(preview);
+    };
+  }, [preview]);
 
   const chooseImage = async (event) => {
     const file = event.target.files?.[0];

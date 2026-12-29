@@ -100,6 +100,13 @@ Grower-entered treatment history is added through
 `POST /api/plants/{plant_id}/treatments`. Existing plant, history, assignment,
 and timeline routes remain available.
 
+The global search endpoint (`GET /api/search?query=...`) searches recorded
+scans, plant profiles, the bundled symptom catalog, and grower-entered
+treatment records. Treatment results are saved records, not treatment advice.
+In the React interface, **Ctrl+K** (or **Cmd+K** on macOS) opens search and
+quick actions for image upload, scan history, adding a plant, and comparing
+scans.
+
 ## Manual severity assessments
 
 Schema version 2 introduced expert-entered severity assessments linked to a
@@ -126,6 +133,21 @@ Schema version 3 adds weather provenance, coarse optional location metadata,
 assessment status, and explicit links from environmental risk assessments to
 the weather observations that support them. Migrate a disposable copy first;
 application startup does not apply migrations automatically.
+
+Schema version 4 adds persistent crop-care tasks. Back up the active database
+and test the migration on a disposable copy before running
+`python -m database_migrations --database "cropcare.db"`. The migration creates
+a timestamped pre-migration backup and does not remove existing scans, plants,
+or health records. Application startup remains read-only and requires the
+database to be migrated explicitly.
+
+Schema version 5 stores read and cleared states for notifications derived from
+real scan history and scheduled care tasks. The same migration command applies
+all pending schema changes and preserves the existing records.
+
+Schema version 6 adds local profile preferences and notification settings.
+There is no account or password system; these settings are shared by the local
+application installation.
 
 The React Digital Health Record can request current weather from the backend
 through `POST /api/plants/{plant_id}/environmental-risk-assessments`. The user

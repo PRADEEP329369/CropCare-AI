@@ -140,8 +140,7 @@ class OutbreakIntelligenceApiTests(unittest.TestCase):
         self.assertEqual(demo["coverage"]["stored_scan_count"], 6)
         self.assertEqual(real["coverage"]["stored_scan_count"], 1)
         self.assertEqual(before_history_count, after_history_count)
-        self.assertEqual(before_schema_version, 3)
-        self.assertEqual(after_schema_version, 3)
+        self.assertEqual(after_schema_version, before_schema_version)
         self.assertNotIn("scan_id", json.dumps(demo))
 
 

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 6
 
 
 def _migration_1(connection):
@@ -324,6 +324,77 @@ def _migration_3(connection):
     )
 
 
+def _migration_4(connection):
+    connection.execute(
+        """
+        CREATE TABLE crop_care_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL CHECK (length(trim(title)) BETWEEN 1 AND 120),
+            crop TEXT NOT NULL DEFAULT '' CHECK (length(crop) <= 100),
+            task_type TEXT NOT NULL CHECK (
+                task_type IN (
+                    'watering', 'fertilizing', 'pruning', 'inspection',
+                    'disease_prevention', 'other'
+                )
+            ),
+            due_at_utc TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 2000),
+            completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX idx_crop_care_tasks_due_at "
+        "ON crop_care_tasks(due_at_utc)"
+    )
+    connection.execute(
+        "CREATE INDEX idx_crop_care_tasks_completed_due_at "
+        "ON crop_care_tasks(completed, due_at_utc)"
+    )
+
+
+def _migration_5(connection):
+    connection.execute(
+        """
+        CREATE TABLE notification_states (
+            source_type TEXT NOT NULL CHECK (
+                source_type IN ('scan', 'care_task')
+            ),
+            source_id INTEGER NOT NULL CHECK (source_id > 0),
+            is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+            is_cleared INTEGER NOT NULL DEFAULT 0 CHECK (is_cleared IN (0, 1)),
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (source_type, source_id)
+        )
+        """
+    )
+
+
+def _migration_6(connection):
+    connection.execute(
+        """
+        CREATE TABLE app_settings (
+            singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+            display_name TEXT NOT NULL DEFAULT 'CropCare AI'
+                CHECK (length(trim(display_name)) BETWEEN 1 AND 80),
+            preferred_crop TEXT NOT NULL DEFAULT ''
+                CHECK (length(preferred_crop) <= 100),
+            location_preference TEXT NOT NULL DEFAULT ''
+                CHECK (length(location_preference) <= 120),
+            notifications_enabled INTEGER NOT NULL DEFAULT 1
+                CHECK (notifications_enabled IN (0, 1)),
+            scan_notifications INTEGER NOT NULL DEFAULT 1
+                CHECK (scan_notifications IN (0, 1)),
+            care_reminders INTEGER NOT NULL DEFAULT 1
+                CHECK (care_reminders IN (0, 1)),
+            updated_at_utc TEXT NOT NULL
+        )
+        """
+    )
+
+
 def _create_backup(database_path, backup_path):
     source_uri = database_path.resolve().as_uri() + "?mode=ro"
     if backup_path.exists():
@@ -398,6 +469,9 @@ def migrate_database(database_path, migration_hook=None):
                     _migration_3,
                     "environmental_observation_provenance_and_risk_links",
                 ),
+                4: (_migration_4, "persistent_crop_care_calendar"),
+                5: (_migration_5, "persistent_notification_read_state"),
+                6: (_migration_6, "local_profile_and_app_preferences"),
             }
             for version in range(current_version + 1, CURRENT_SCHEMA_VERSION + 1):
                 migration, migration_name = migrations[version]

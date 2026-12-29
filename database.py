@@ -4,7 +4,7 @@ import json
 import math
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from database_migrations import CURRENT_SCHEMA_VERSION
@@ -55,6 +55,9 @@ def ensure_schema_current():
         "environmental_risk_observation_links",
         "recommendation_records",
         "treatment_records",
+        "crop_care_tasks",
+        "notification_states",
+        "app_settings",
     }
     missing_tables = required_tables - tables
     if missing_tables:
@@ -178,6 +181,515 @@ def get_history():
     connection.close()
 
     return records
+
+
+_CARE_TASK_TYPES = {
+    "watering",
+    "fertilizing",
+    "pruning",
+    "inspection",
+    "disease_prevention",
+    "other",
+}
+
+
+def _normalize_task_due_at(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("A task due date and time are required.")
+    try:
+        due_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ValueError("The task due date and time are invalid.") from error
+    if due_at.tzinfo is None or due_at.utcoffset() is None:
+        raise ValueError("The task due date and time must include a timezone.")
+    return due_at.astimezone(timezone.utc).isoformat()
+
+
+def _validate_care_task_fields(fields):
+    normalized = {}
+    if "title" in fields:
+        title = fields["title"].strip() if isinstance(fields["title"], str) else ""
+        if not title or len(title) > 120:
+            raise ValueError("Task title must contain 1 to 120 characters.")
+        normalized["title"] = title
+    if "crop" in fields:
+        crop = fields["crop"].strip() if isinstance(fields["crop"], str) else None
+        if crop is None or len(crop) > 100:
+            raise ValueError("Crop must be 100 characters or fewer.")
+        normalized["crop"] = crop
+    if "task_type" in fields:
+        task_type = fields["task_type"]
+        if task_type not in _CARE_TASK_TYPES:
+            raise ValueError("Unsupported crop care task type.")
+        normalized["task_type"] = task_type
+    if "due_at_utc" in fields:
+        normalized["due_at_utc"] = _normalize_task_due_at(fields["due_at_utc"])
+    if "description" in fields:
+        description = (
+            fields["description"]
+            if isinstance(fields["description"], str)
+            else None
+        )
+        if description is None or len(description) > 2000:
+            raise ValueError("Task description must be 2000 characters or fewer.")
+        normalized["description"] = description.strip()
+    if "completed" in fields:
+        completed = fields["completed"]
+        if not isinstance(completed, bool):
+            raise ValueError("Task completion state must be true or false.")
+        normalized["completed"] = int(completed)
+    return normalized
+
+
+def _care_task_from_row(row):
+    if row is None:
+        return None
+    return {
+        "id": row[0],
+        "title": row[1],
+        "crop": row[2],
+        "task_type": row[3],
+        "due_at_utc": row[4],
+        "description": row[5],
+        "completed": bool(row[6]),
+        "created_at_utc": row[7],
+        "updated_at_utc": row[8],
+    }
+
+
+def get_care_tasks():
+    connection = get_connection()
+    try:
+        rows = connection.execute(
+            """
+            SELECT id, title, crop, task_type, due_at_utc, description,
+                   completed, created_at_utc, updated_at_utc
+            FROM crop_care_tasks
+            ORDER BY due_at_utc, id
+            """
+        ).fetchall()
+        return [_care_task_from_row(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def create_care_task(fields):
+    normalized = _validate_care_task_fields(fields)
+    required = {"title", "crop", "task_type", "due_at_utc", "description"}
+    if not required.issubset(normalized):
+        raise ValueError("Task title, crop, type, due date, and description are required.")
+
+    now = _utc_now()
+    connection = get_connection()
+    try:
+        cursor = connection.execute(
+            """
+            INSERT INTO crop_care_tasks (
+                title, crop, task_type, due_at_utc, description,
+                completed, created_at_utc, updated_at_utc
+            )
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                normalized["title"],
+                normalized["crop"],
+                normalized["task_type"],
+                normalized["due_at_utc"],
+                normalized["description"],
+                now,
+                now,
+            ),
+        )
+        row = connection.execute(
+            """
+            SELECT id, title, crop, task_type, due_at_utc, description,
+                   completed, created_at_utc, updated_at_utc
+            FROM crop_care_tasks WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+        connection.commit()
+        return _care_task_from_row(row)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def update_care_task(task_id, fields):
+    if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id < 1:
+        raise ValueError("Task ID must be a positive integer.")
+    normalized = _validate_care_task_fields(fields)
+    if not normalized:
+        raise ValueError("At least one task field must be provided.")
+    normalized["updated_at_utc"] = _utc_now()
+    assignments = ", ".join(f"{column} = ?" for column in normalized)
+    values = list(normalized.values()) + [task_id]
+
+    connection = get_connection()
+    try:
+        cursor = connection.execute(
+            f"UPDATE crop_care_tasks SET {assignments} WHERE id = ?",
+            values,
+        )
+        if cursor.rowcount == 0:
+            connection.rollback()
+            return None
+        row = connection.execute(
+            """
+            SELECT id, title, crop, task_type, due_at_utc, description,
+                   completed, created_at_utc, updated_at_utc
+            FROM crop_care_tasks WHERE id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        connection.commit()
+        return _care_task_from_row(row)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def delete_care_task(task_id):
+    if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id < 1:
+        raise ValueError("Task ID must be a positive integer.")
+    connection = get_connection()
+    try:
+        cursor = connection.execute(
+            "DELETE FROM crop_care_tasks WHERE id = ?",
+            (task_id,),
+        )
+        connection.commit()
+        return cursor.rowcount > 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def _notification_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            timestamp = datetime.strptime(value, "%d-%m-%Y %I:%M:%S %p")
+        except ValueError:
+            return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc)
+
+
+def get_notifications(
+    include_scans=True,
+    include_care_tasks=True,
+    now=None,
+):
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("Notification time must include a timezone.")
+    now = now.astimezone(timezone.utc)
+
+    connection = get_connection()
+    try:
+        scans = connection.execute(
+            """
+            SELECT id, date_time, crop, disease, confidence, recorded_at_utc
+            FROM prediction_history
+            ORDER BY id DESC
+            LIMIT 25
+            """
+        ).fetchall()
+        tasks = connection.execute(
+            """
+            SELECT id, title, crop, task_type, due_at_utc, completed
+            FROM crop_care_tasks
+            WHERE completed = 0
+            ORDER BY due_at_utc
+            """
+        ).fetchall()
+        states = {
+            (source_type, source_id): (bool(is_read), bool(is_cleared))
+            for source_type, source_id, is_read, is_cleared in connection.execute(
+                """
+                SELECT source_type, source_id, is_read, is_cleared
+                FROM notification_states
+                """
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+
+    events = []
+    if include_scans:
+        for scan_id, date_time, crop, disease, confidence, recorded_at in scans:
+            events.append({
+                "id": f"scan:{scan_id}",
+                "source_type": "scan",
+                "source_id": scan_id,
+                "title": f"Scan result — {crop or 'Crop not identified'}",
+                "message": (
+                    f"Model classification: {disease or 'Not available'}"
+                    + (
+                        f" ({confidence} model confidence)."
+                        if confidence
+                        else "."
+                    )
+                ),
+                "timestamp": recorded_at or date_time,
+                "_sort_time": _notification_time(recorded_at or date_time),
+            })
+
+    upcoming_limit = now + timedelta(days=7)
+    if include_care_tasks:
+        for task_id, title, crop, task_type, due_at, _completed in tasks:
+            task_time = _notification_time(due_at)
+            if task_time is None or task_time > upcoming_limit:
+                continue
+            is_overdue = task_time < now
+            events.append({
+                "id": f"care_task:{task_id}",
+                "source_type": "care_task",
+                "source_id": task_id,
+                "title": "Overdue crop care task" if is_overdue else "Upcoming crop care task",
+                "message": f"{title}{f' · {crop}' if crop else ''} ({task_type.replace('_', ' ')}).",
+                "timestamp": due_at,
+                "_sort_time": task_time,
+            })
+
+    visible = []
+    for event in events:
+        is_read, is_cleared = states.get(
+            (event["source_type"], event["source_id"]),
+            (False, False),
+        )
+        if is_cleared:
+            continue
+        event["is_read"] = is_read
+        event.pop("_sort_time")
+        visible.append(event)
+
+    visible.sort(
+        key=lambda event: _notification_time(event["timestamp"]) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    return visible[:50]
+
+
+def set_notification_state(source_type, source_id, is_read=None, is_cleared=None):
+    if source_type not in {"scan", "care_task"}:
+        raise ValueError("Unsupported notification source type.")
+    if isinstance(source_id, bool) or not isinstance(source_id, int) or source_id < 1:
+        raise ValueError("Notification source ID must be a positive integer.")
+    if is_read is None and is_cleared is None:
+        raise ValueError("A notification state change is required.")
+    if is_read is not None and not isinstance(is_read, bool):
+        raise ValueError("Read state must be true or false.")
+    if is_cleared is not None and not isinstance(is_cleared, bool):
+        raise ValueError("Clear state must be true or false.")
+
+    connection = get_connection()
+    try:
+        connection.execute(
+            """
+            INSERT INTO notification_states (
+                source_type, source_id, is_read, is_cleared, updated_at_utc
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(source_type, source_id) DO UPDATE SET
+                is_read = COALESCE(?, notification_states.is_read),
+                is_cleared = COALESCE(?, notification_states.is_cleared),
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (
+                source_type,
+                source_id,
+                int(is_read) if is_read is not None else 0,
+                int(is_cleared) if is_cleared is not None else 0,
+                _utc_now(),
+                int(is_read) if is_read is not None else None,
+                int(is_cleared) if is_cleared is not None else None,
+            ),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def mark_all_notifications_read(include_scans=True, include_care_tasks=True):
+    notifications = get_notifications(
+        include_scans=include_scans,
+        include_care_tasks=include_care_tasks,
+    )
+    for notification in notifications:
+        set_notification_state(
+            notification["source_type"],
+            notification["source_id"],
+            is_read=True,
+        )
+    return len(notifications)
+
+
+def clear_all_notifications(include_scans=True, include_care_tasks=True):
+    notifications = get_notifications(
+        include_scans=include_scans,
+        include_care_tasks=include_care_tasks,
+    )
+    for notification in notifications:
+        set_notification_state(
+            notification["source_type"],
+            notification["source_id"],
+            is_cleared=True,
+        )
+    return len(notifications)
+
+
+_DEFAULT_APP_SETTINGS = {
+    "display_name": "CropCare AI",
+    "preferred_crop": "",
+    "location_preference": "",
+    "notifications_enabled": True,
+    "scan_notifications": True,
+    "care_reminders": True,
+}
+
+
+def get_app_settings():
+    connection = get_connection()
+    try:
+        row = connection.execute(
+            """
+            SELECT display_name, preferred_crop, location_preference,
+                   notifications_enabled, scan_notifications, care_reminders
+            FROM app_settings WHERE singleton_id = 1
+            """
+        ).fetchone()
+    finally:
+        connection.close()
+
+    if row is None:
+        return dict(_DEFAULT_APP_SETTINGS)
+    return {
+        "display_name": row[0],
+        "preferred_crop": row[1],
+        "location_preference": row[2],
+        "notifications_enabled": bool(row[3]),
+        "scan_notifications": bool(row[4]),
+        "care_reminders": bool(row[5]),
+    }
+
+
+def save_app_settings(fields):
+    allowed = set(_DEFAULT_APP_SETTINGS)
+    if not isinstance(fields, dict) or not fields or set(fields) - allowed:
+        raise ValueError("Provide at least one supported application setting.")
+
+    updated = get_app_settings()
+    for key, value in fields.items():
+        if key in {"notifications_enabled", "scan_notifications", "care_reminders"}:
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false.")
+            updated[key] = value
+            continue
+
+        if not isinstance(value, str):
+            raise ValueError(f"{key} must be text.")
+        value = value.strip()
+        limit = 80 if key == "display_name" else 100 if key == "preferred_crop" else 120
+        if len(value) > limit or (key == "display_name" and not value):
+            raise ValueError(f"{key} is empty or exceeds its allowed length.")
+        updated[key] = value
+
+    now = _utc_now()
+    connection = get_connection()
+    try:
+        connection.execute(
+            """
+            INSERT INTO app_settings (
+                singleton_id, display_name, preferred_crop,
+                location_preference, notifications_enabled,
+                scan_notifications, care_reminders, updated_at_utc
+            )
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(singleton_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                preferred_crop = excluded.preferred_crop,
+                location_preference = excluded.location_preference,
+                notifications_enabled = excluded.notifications_enabled,
+                scan_notifications = excluded.scan_notifications,
+                care_reminders = excluded.care_reminders,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (
+                updated["display_name"],
+                updated["preferred_crop"],
+                updated["location_preference"],
+                int(updated["notifications_enabled"]),
+                int(updated["scan_notifications"]),
+                int(updated["care_reminders"]),
+                now,
+            ),
+        )
+        connection.commit()
+        return updated
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def search_treatment_records(search_term, limit=8):
+    normalized_term = str(search_term).strip().lower()
+    if not normalized_term:
+        return []
+
+    pattern = f"%{normalized_term}%"
+    connection = get_connection()
+    try:
+        rows = connection.execute(
+            """
+            SELECT treatment_records.id, treatment_records.plant_id,
+                   treatment_records.treatment_name, treatment_records.details,
+                   treatment_records.outcome, treatment_records.source,
+                   plants.plant_name, plants.crop
+            FROM treatment_records
+            LEFT JOIN plants ON plants.id = treatment_records.plant_id
+            WHERE lower(treatment_records.treatment_name) LIKE ?
+               OR lower(treatment_records.details) LIKE ?
+               OR lower(COALESCE(treatment_records.outcome, '')) LIKE ?
+               OR lower(COALESCE(treatment_records.source, '')) LIKE ?
+               OR lower(COALESCE(plants.plant_name, '')) LIKE ?
+               OR lower(COALESCE(plants.crop, '')) LIKE ?
+            ORDER BY treatment_records.id DESC
+            LIMIT ?
+            """,
+            (pattern, pattern, pattern, pattern, pattern, pattern, limit),
+        ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "plant_id": row[1],
+                "treatment_name": row[2],
+                "details": row[3],
+                "outcome": row[4],
+                "source": row[5],
+                "plant_name": row[6],
+                "crop": row[7],
+            }
+            for row in rows
+        ]
+    finally:
+        connection.close()
 
 
 def get_outbreak_scan_records():
